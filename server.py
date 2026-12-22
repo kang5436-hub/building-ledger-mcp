@@ -5,7 +5,8 @@ from urllib.parse import unquote
 import requests
 from fastmcp import FastMCP
 
-BASE_URL = "https://apis.data.go.kr/1613000/BldRgstHubService"
+BLD_BASE_URL = "https://apis.data.go.kr/1613000/BldRgstHubService"
+VWORLD_NED_BASE_URL = "https://api.vworld.kr/ned/data"
 
 mcp = FastMCP("building-ledger-mcp")
 
@@ -39,12 +40,12 @@ def _call_bld_api(
     if str(ji).strip():
         params["ji"] = str(ji).strip().zfill(4)
 
-    url = f"{BASE_URL}/{operation}"
+    url = f"{BLD_BASE_URL}/{operation}"
     try:
         resp = requests.get(url, params=params, timeout=20)
         resp.raise_for_status()
     except requests.RequestException as exc:
-        return {"error": f"API 요청 실패: {exc}"}
+        return {"error": f"건축물대장 API 요청 실패: {exc}"}
 
     try:
         return resp.json()
@@ -56,6 +57,80 @@ def _call_bld_api(
         }
 
 
+def _build_pnu(
+    sigungu_cd: str = "",
+    bjdong_cd: str = "",
+    ledger_type: str = "1",
+    bun: str = "",
+    ji: str = "0",
+    pnu: str = "",
+) -> tuple[str | None, str | None]:
+    direct_pnu = str(pnu).strip()
+    if direct_pnu:
+        if 8 <= len(direct_pnu) <= 19 and direct_pnu.isdigit():
+            return direct_pnu, None
+        return None, "pnu는 숫자 8~19자리여야 합니다. (단일 필지 조회는 19자리: 법정동코드10 + 대장구분1 + 본번4 + 부번4)"
+
+    sgg = str(sigungu_cd).strip().zfill(5)
+    bjd = str(bjdong_cd).strip().zfill(5)
+    ltype = str(ledger_type).strip()
+    raw_bun = str(bun).strip()
+    raw_ji = str(ji).strip()
+
+    if not (len(sgg) == 5 and sgg.isdigit() and len(bjd) == 5 and bjd.isdigit()):
+        return None, "sigungu_cd(5자리)와 bjdong_cd(5자리)를 숫자로 입력하거나 pnu를 직접 입력하세요."
+    if not (raw_bun and raw_bun.isdigit() and len(raw_bun) <= 4):
+        return None, "bun(본번)은 1~4자리 숫자로 입력하거나 pnu를 직접 입력하세요."
+    if raw_ji and not (raw_ji.isdigit() and len(raw_ji) <= 4):
+        return None, "ji(부번)는 1~4자리 숫자여야 합니다."
+    if ltype not in {"1", "2", "8", "9"}:
+        return None, "ledger_type은 1(토지대장), 2(임야대장), 8(폐쇄토지대장), 9(폐쇄임야대장) 중 하나여야 합니다."
+
+    main_no = raw_bun.zfill(4)
+    sub_no = raw_ji.zfill(4) if raw_ji else "0000"
+    return f"{sgg}{bjd}{ltype}{main_no}{sub_no}", None
+
+
+def _call_vworld_ned(
+    operation: str,
+    pnu: str,
+    num_of_rows: int = 10,
+    page_no: int = 1,
+) -> dict[str, Any]:
+    api_key = os.environ.get("VWORLD_API_KEY", "").strip()
+    if not api_key:
+        return {"error": "VWORLD_API_KEY 환경 변수가 설정되지 않았습니다. Render Environment 탭에 추가하세요."}
+
+    params: dict[str, Any] = {
+        "key": api_key,
+        "pnu": pnu,
+        "format": "json",
+        "numOfRows": max(1, min(int(num_of_rows), 1000)),
+        "pageNo": max(1, int(page_no)),
+    }
+
+    domain = os.environ.get("VWORLD_DOMAIN", "").strip()
+    if domain:
+        params["domain"] = domain
+
+    url = f"{VWORLD_NED_BASE_URL}/{operation}"
+    try:
+        resp = requests.get(url, params=params, timeout=20)
+        resp.raise_for_status()
+    except requests.RequestException as exc:
+        return {"error": f"브이월드 API 요청 실패: {exc}"}
+
+    try:
+        return resp.json()
+    except ValueError:
+        return {
+            "error": "JSON이 아닌 원본 응답(XML 오류 등)이 반환되었습니다.",
+            "status_code": resp.status_code,
+            "raw_text": resp.text[:2000],
+        }
+
+
+# 기존 건축HUB 건축물대장 도구 5종 (이름 및 동작 유지)
 @mcp.tool()
 def get_building_title_info(
     sigungu_cd: str,
@@ -176,6 +251,194 @@ def get_building_expos_area_info(
         num_of_rows,
         page_no,
     )
+
+
+# 신규 브이월드 국가중점데이터(NED) 토지대장 도구 5종
+@mcp.tool()
+def get_land_forest_ledger(
+    sigungu_cd: str = "",
+    bjdong_cd: str = "",
+    ledger_type: str = "1",
+    bun: str = "",
+    ji: str = "0",
+    pnu: str = "",
+    num_of_rows: int = 10,
+    page_no: int = 1,
+) -> dict[str, Any]:
+    """브이월드 국가중점데이터(NED) 토지임야목록조회(ladfrlList)를 호출합니다.
+
+    ledger_type: 대장구분코드 (1: 토지대장, 2: 임야대장, 8: 폐쇄토지대장, 9: 폐쇄임야대장)
+    pnu: 19자리 필지고유번호 직접 입력 시 우선 적용 (일부 지역 단위 8~18자리 허용)
+    """
+    resolved_pnu, err = _build_pnu(sigungu_cd, bjdong_cd, ledger_type, bun, ji, pnu)
+    if err or not resolved_pnu:
+        return {"error": err}
+    return _call_vworld_ned("ladfrlList", resolved_pnu, num_of_rows, page_no)
+
+
+@mcp.tool()
+def get_land_use_attr(
+    sigungu_cd: str = "",
+    bjdong_cd: str = "",
+    ledger_type: str = "1",
+    bun: str = "",
+    ji: str = "0",
+    pnu: str = "",
+    num_of_rows: int = 20,
+    page_no: int = 1,
+) -> dict[str, Any]:
+    """브이월드 국가중점데이터(NED) 용도지역지구 및 토지이용계획 속성조회(getLandUseAttr)를 호출합니다."""
+    resolved_pnu, err = _build_pnu(sigungu_cd, bjdong_cd, ledger_type, bun, ji, pnu)
+    if err or not resolved_pnu:
+        return {"error": err}
+    return _call_vworld_ned("getLandUseAttr", resolved_pnu, num_of_rows, page_no)
+
+
+@mcp.tool()
+def get_indvd_land_price_attr(
+    sigungu_cd: str = "",
+    bjdong_cd: str = "",
+    ledger_type: str = "1",
+    bun: str = "",
+    ji: str = "0",
+    pnu: str = "",
+    num_of_rows: int = 10,
+    page_no: int = 1,
+) -> dict[str, Any]:
+    """브이월드 국가중점데이터(NED) 개별공시지가 속성조회(getIndvdLandPriceAttr)를 호출합니다."""
+    resolved_pnu, err = _build_pnu(sigungu_cd, bjdong_cd, ledger_type, bun, ji, pnu)
+    if err or not resolved_pnu:
+        return {"error": err}
+    return _call_vworld_ned("getIndvdLandPriceAttr", resolved_pnu, num_of_rows, page_no)
+
+
+@mcp.tool()
+def get_land_grade_list(
+    sigungu_cd: str = "",
+    bjdong_cd: str = "",
+    ledger_type: str = "1",
+    bun: str = "",
+    ji: str = "0",
+    pnu: str = "",
+    num_of_rows: int = 10,
+    page_no: int = 1,
+) -> dict[str, Any]:
+    """브이월드 국가중점데이터(NED) 토지등급목록조회(ladgrdList)를 호출합니다."""
+    resolved_pnu, err = _build_pnu(sigungu_cd, bjdong_cd, ledger_type, bun, ji, pnu)
+    if err or not resolved_pnu:
+        return {"error": err}
+    return _call_vworld_ned("ladgrdList", resolved_pnu, num_of_rows, page_no)
+
+
+@mcp.tool()
+def get_land_right_reg_list(
+    sigungu_cd: str = "",
+    bjdong_cd: str = "",
+    ledger_type: str = "1",
+    bun: str = "",
+    ji: str = "0",
+    pnu: str = "",
+    num_of_rows: int = 10,
+    page_no: int = 1,
+) -> dict[str, Any]:
+    """브이월드 국가중점데이터(NED) 대지권등록목록조회(ldaregList)를 호출합니다."""
+    resolved_pnu, err = _build_pnu(sigungu_cd, bjdong_cd, ledger_type, bun, ji, pnu)
+    if err or not resolved_pnu:
+        return {"error": err}
+    return _call_vworld_ned("ldaregList", resolved_pnu, num_of_rows, page_no)
+
+
+# 건축물대장 + 토지대장 + 용도지역지구 + 개별공시지가 통합 대조 도구 1종
+@mcp.tool()
+def get_integrated_parcel_overview(
+    sigungu_cd: str,
+    bjdong_cd: str,
+    bun: str,
+    ji: str = "0",
+    plat_gb_cd: str = "0",
+    ledger_type: str = "",
+    num_of_rows: int = 10,
+) -> dict[str, Any]:
+    """동일 필지의 건축물대장 표제부와 토지임야, 용도지역지구, 개별공시지가를 한 번에 조회합니다.
+
+    plat_gb_cd(건축물대장): 0(대지), 1(산), 2(블록)
+    ledger_type(토지대장): 비워 두면 plat_gb_cd 0은 1(토지대장), 1은 2(임야대장)로 자동 변환합니다.
+    ji: 기본값 0(부번 없음, 0000으로 일치 조회). 건축물대장에서 전체 부번을 보려면 빈 문자열 입력.
+    """
+    safe_rows = max(1, min(int(num_of_rows), 100))
+    plat = str(plat_gb_cd).strip()
+    ltype = str(ledger_type).strip()
+
+    bld_result = _call_bld_api(
+        "getBrTitleInfo",
+        sigungu_cd,
+        bjdong_cd,
+        plat,
+        bun,
+        ji,
+        safe_rows,
+        1,
+    )
+
+    if not ltype:
+        if plat == "0":
+            ltype = "1"
+        elif plat == "1":
+            ltype = "2"
+        else:
+            land_err = {
+                "error": "plat_gb_cd가 2(블록)인 경우 PNU 대장구분코드 자동 변환이 불가능합니다. ledger_type(1, 2, 8, 9)을 직접 입력해 주세요."
+            }
+            return {
+                "query_codes": {
+                    "sigungu_cd": str(sigungu_cd).strip().zfill(5),
+                    "bjdong_cd": str(bjdong_cd).strip().zfill(5),
+                    "plat_gb_cd": plat,
+                    "ledger_type": "",
+                    "bun": str(bun).strip(),
+                    "ji": str(ji).strip(),
+                    "pnu": None,
+                },
+                "building_title": bld_result,
+                "land_forest_ledger": land_err,
+                "land_use_attr": land_err,
+                "indvd_land_price": land_err,
+            }
+
+    resolved_pnu, err = _build_pnu(sigungu_cd, bjdong_cd, ltype, bun, ji, "")
+    if err or not resolved_pnu:
+        land_err = {"error": err}
+        return {
+            "query_codes": {
+                "sigungu_cd": str(sigungu_cd).strip().zfill(5),
+                "bjdong_cd": str(bjdong_cd).strip().zfill(5),
+                "plat_gb_cd": plat,
+                "ledger_type": ltype,
+                "bun": str(bun).strip(),
+                "ji": str(ji).strip(),
+                "pnu": None,
+            },
+            "building_title": bld_result,
+            "land_forest_ledger": land_err,
+            "land_use_attr": land_err,
+            "indvd_land_price": land_err,
+        }
+
+    return {
+        "query_codes": {
+            "sigungu_cd": str(sigungu_cd).strip().zfill(5),
+            "bjdong_cd": str(bjdong_cd).strip().zfill(5),
+            "plat_gb_cd": plat,
+            "ledger_type": ltype,
+            "bun": str(bun).strip(),
+            "ji": str(ji).strip(),
+            "pnu": resolved_pnu,
+        },
+        "building_title": bld_result,
+        "land_forest_ledger": _call_vworld_ned("ladfrlList", resolved_pnu, safe_rows, 1),
+        "land_use_attr": _call_vworld_ned("getLandUseAttr", resolved_pnu, max(safe_rows, 20), 1),
+        "indvd_land_price": _call_vworld_ned("getIndvdLandPriceAttr", resolved_pnu, safe_rows, 1),
+    }
 
 
 if __name__ == "__main__":
